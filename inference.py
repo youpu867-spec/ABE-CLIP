@@ -225,7 +225,7 @@ def main():
     lambda_pos = float(args.lambda_pos)
     lambda_neg = float(args.lambda_neg)
 
-    nlp = stanza.Pipeline(lang='en', processors='tokenize,pos,constituency', download_method=None)
+    nlp = stanza.Pipeline(lang='en', processors='tokenize,pos,constituency')
     matcher = ClipPatchTokenMatcher(
         model_root=args.model,
         device=args.device,
