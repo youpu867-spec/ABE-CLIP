@@ -114,7 +114,7 @@ def extract_attribution_indices(doc):
 
 def get_pairs(text: str, parser=None):
     if parser is None:
-        nlp = stanza.Pipeline(lang='en', processors='tokenize,pos,constituency', download_method=None)
+        nlp = stanza.Pipeline(lang="en", processors="tokenize,pos,constituency")
     else:
         nlp = parser
     parse_doc = nlp(text)
