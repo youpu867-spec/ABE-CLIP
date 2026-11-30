@@ -344,7 +344,7 @@ class ClipPatchTokenMatcher:
 
         prompt_embs, eot_id, _, _ = self.get_prompt_embeds_with_eid(prompt)
         if prompt_embs.size(1) <= eot_id + tok_no:
-            print("⚠️ 错误：索引越界")
+            print("⚠️ error：index oput")
         target_embs = prompt_embs[:, eot_id + tok_no:eot_id + tok_no + tok_num]
 
         self.eot_cache[key] = target_embs.detach()
