@@ -17,14 +17,13 @@ from utils import check_prompt, get_pairs
 np.set_printoptions(threshold=np.inf)
 
 
-
 def load_pairs(json_path: Path):
     data = json.loads(json_path.read_text(encoding="utf-8"))
     for item in data:
         yield item["image_path"], item["true_caption"], item["false_caption"]
 
 
-def grouper(iterable, n):
+def iter_batches(iterable, n):
     it = iter(iterable)
     while True:
         chunk = list(islice(it, n))
@@ -32,7 +31,8 @@ def grouper(iterable, n):
             break
         yield chunk
 
-def global_z(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+
+def global_z_score(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     mu = x.mean()
     sd = x.std()
     return (x - mu) / (sd + eps)
@@ -57,7 +57,7 @@ def topk_patch_indices_and_scores(token_vec: torch.Tensor, patch_feats: torch.Te
     return idx, vals
 
 
-def patch_set_similarity_weighted_average(
+def compute_weighted_patch_similarity(
     patch_feats: torch.Tensor,
     idx_a: torch.Tensor,
     score_a: torch.Tensor,
@@ -83,11 +83,11 @@ def patch_set_similarity_weighted_average(
     return torch.sum(weight_mat * sim)
 
 
-def compute_formula9_weighted_score_with_matcher(
+def compute_binding_consistency_score(
     matcher,
     prompt: str,
     valid_mask: torch.Tensor,
-    post_valid_token_feats: torch.Tensor,
+    refined_token_features: torch.Tensor,
     patch_feats: torch.Tensor,
     bind_patch_k: int = 5,
     attr_tau: float = 0.1,
@@ -104,7 +104,7 @@ def compute_formula9_weighted_score_with_matcher(
     valid_index_map = build_valid_index_map(valid_mask)
 
     scores = []
-    t_post = post_valid_token_feats.size(0)
+    num_valid_tokens = refined_token_features.size(0)
 
     for pair in pairs:
         if pair["concept"] == pair["subject"]:
@@ -122,24 +122,24 @@ def compute_formula9_weighted_score_with_matcher(
 
         if len(attr_compact) == 0 or len(obj_compact) == 0:
             continue
-        if max(attr_compact) >= t_post or max(obj_compact) >= t_post:
+        if max(attr_compact) >= num_valid_tokens or max(obj_compact) >= num_valid_tokens:
             continue
 
-        attr_post = post_valid_token_feats[attr_compact].mean(dim=0)
-        obj_post = post_valid_token_feats[obj_compact].mean(dim=0)
+        refined_attribute = refined_token_features[attr_compact].mean(dim=0)
+        refined_object = refined_token_features[obj_compact].mean(dim=0)
 
-        attr_post = F.normalize(attr_post, p=2, dim=0)
-        obj_post = F.normalize(obj_post, p=2, dim=0)
+        refined_attribute = F.normalize(refined_attribute, p=2, dim=0)
+        refined_object = F.normalize(refined_object, p=2, dim=0)
 
-        idx_attr_post, score_attr_post = topk_patch_indices_and_scores(attr_post, patch_feats, bind_patch_k)
-        idx_obj_post, score_obj_post = topk_patch_indices_and_scores(obj_post, patch_feats, bind_patch_k)
+        attribute_patch_indices, attribute_patch_scores = topk_patch_indices_and_scores(refined_attribute, patch_feats, bind_patch_k)
+        object_patch_indices, object_patch_scores = topk_patch_indices_and_scores(refined_object, patch_feats, bind_patch_k)
 
-        pair_score = patch_set_similarity_weighted_average(
+        pair_score = compute_weighted_patch_similarity(
             patch_feats=patch_feats,
-            idx_a=idx_attr_post,
-            score_a=score_attr_post,
-            idx_o=idx_obj_post,
-            score_o=score_obj_post,
+            idx_a=attribute_patch_indices,
+            score_a=attribute_patch_scores,
+            idx_o=object_patch_indices,
+            score_o=object_patch_scores,
             attr_tau=attr_tau,
             obj_tau=obj_tau,
         )
@@ -161,7 +161,7 @@ def main():
 
     parser.add_argument(
         "--neighbor_k", type=int, default=5,
-        help="number of neighbor objects used in get_magnet_direction",
+        help="number of neighbor objects used for semantic refinement",
     )
 
     parser.add_argument("--model", type=Path, default="C:/fg-clip-base")
@@ -181,7 +181,7 @@ def main():
 
     parser.add_argument(
         "--bind_patch_k", type=int, default=5,
-        help="top-K patches used by refined attribute/object tokens in Formula (9)",
+        help="top-K patches per refined attribute/object representation for binding consistency",
     )
     parser.add_argument(
         "--attr_tau", type=float, default=0.1,
@@ -194,7 +194,7 @@ def main():
 
     parser.add_argument(
         "--lambda_delta", type=float, default=1.0,
-        help="coefficient for z-scored Formula(9) in S_local = z(S_mag) + lambda_delta * z(Delta)",
+        help="weight of normalized binding consistency in the combined local score",
     )
 
     parser.add_argument(
@@ -270,7 +270,7 @@ def main():
     global_scores = torch.zeros(n, 2)
     filled = torch.zeros(n, dtype=torch.bool)
 
-    for batch_idxs in grouper(list(range(len(image_names))), args.img_batch_size):
+    for batch_idxs in iter_batches(list(range(len(image_names))), args.img_batch_size):
         imgs = torch.cat([
             matcher.image_processor(
                 images=Image.open(args.image_dir / image_names[i]).convert("RGB"),
@@ -314,12 +314,12 @@ def main():
     assert filled.all(), f"Some indices of global_scores were never written: {torch.where(~filled)[0][:10].tolist()}"
 
     # Token↔Patch
-    score_matrix_eid = torch.zeros(n, 2)
-    score_matrix_mag = torch.zeros(n, 2)
-    score_matrix_formula9 = torch.zeros(n, 2)
+    original_alignment_scores = torch.zeros(n, 2)
+    refined_alignment_scores = torch.zeros(n, 2)
+    binding_consistency_scores = torch.zeros(n, 2)
 
     for _, img_batch in enumerate(
-        tqdm(grouper(list(enumerate(image_names)), args.img_batch_size), desc="Images", unit="batch")
+        tqdm(iter_batches(list(enumerate(image_names)), args.img_batch_size), desc="Images", unit="batch")
     ):
         batch_idxs, batch_fns = zip(*img_batch)
 
@@ -345,25 +345,25 @@ def main():
         for bi, global_idx in enumerate(batch_idxs):
             caps = [true_captions[global_idx], false_captions[global_idx]]
 
-            feats_eid, feats_mag, feats_formula9 = [], [], []
+            original_caption_scores, refined_caption_scores, binding_caption_scores = [], [], []
             valid_patches = patch[bi]
 
             for cap in caps:
                 cap = check_prompt(cap)
 
-                # EID tokens
-                eid_feats, eot_index, valid_mask, _ = matcher.get_prompt_embeds_with_eid(cap)
-                token_feats = matcher.model.text_filip_projection(eid_feats.squeeze(0))
+                # Original token features
+                original_token_features, eot_index, valid_mask, _ = matcher.get_prompt_embeds_with_eid(cap)
+                token_feats = matcher.model.text_filip_projection(original_token_features.squeeze(0))
                 token_feats = F.normalize(token_feats, p=2, dim=-1)
                 valid_token_feats = token_feats[valid_mask]
 
                 sims = valid_token_feats @ valid_patches.T
                 topk = sims.topk(args.top_k, dim=-1).values
                 score = topk.mean()
-                feats_eid.append(score)
+                original_caption_scores.append(score)
 
-                # MAG tokens
-                mag_feats, _, _ = matcher.get_magnet_direction(
+                # Refined token features
+                refined_token_features, _, _ = matcher.get_magnet_direction(
                     cap,
                     return_original=True,
                     K=args.neighbor_k,
@@ -373,119 +373,119 @@ def main():
                     neighbor_replace_seed=args.neighbor_replace_seed,
                 )
 
-                mag_feats = matcher.model.text_filip_projection(mag_feats.squeeze(0))
-                mag_feats = F.normalize(mag_feats, p=2, dim=-1)
-                valid_mag_feats = mag_feats[valid_mask]
+                refined_token_features = matcher.model.text_filip_projection(refined_token_features.squeeze(0))
+                refined_token_features = F.normalize(refined_token_features, p=2, dim=-1)
+                valid_refined_features = refined_token_features[valid_mask]
 
-                sims_mag = valid_mag_feats @ valid_patches.T
-                topk_mag = sims_mag.topk(args.top_k, dim=-1).values
-                score_mag = topk_mag.mean()
-                feats_mag.append(score_mag)
+                refined_patch_similarities = valid_refined_features @ valid_patches.T
+                refined_topk_scores = refined_patch_similarities.topk(args.top_k, dim=-1).values
+                refined_alignment_score = refined_topk_scores.mean()
+                refined_caption_scores.append(refined_alignment_score)
 
-                # Formula (9): weighted average patch-set similarity
-                formula9_score = compute_formula9_weighted_score_with_matcher(
+                # Attribute-object binding consistency
+                binding_consistency_score = compute_binding_consistency_score(
                     matcher=matcher,
                     prompt=cap,
                     valid_mask=valid_mask,
-                    post_valid_token_feats=valid_mag_feats,
+                    refined_token_features=valid_refined_features,
                     patch_feats=valid_patches,
                     bind_patch_k=args.bind_patch_k,
                     attr_tau=args.attr_tau,
                     obj_tau=args.obj_tau,
                 )
-                feats_formula9.append(formula9_score)
+                binding_caption_scores.append(binding_consistency_score)
 
-            score_matrix_eid[global_idx, 0] = feats_eid[0].detach().cpu()
-            score_matrix_eid[global_idx, 1] = feats_eid[1].detach().cpu()
-            score_matrix_mag[global_idx, 0] = feats_mag[0].detach().cpu()
-            score_matrix_mag[global_idx, 1] = feats_mag[1].detach().cpu()
-            score_matrix_formula9[global_idx, 0] = feats_formula9[0].detach().cpu()
-            score_matrix_formula9[global_idx, 1] = feats_formula9[1].detach().cpu()
+            original_alignment_scores[global_idx, 0] = original_caption_scores[0].detach().cpu()
+            original_alignment_scores[global_idx, 1] = original_caption_scores[1].detach().cpu()
+            refined_alignment_scores[global_idx, 0] = refined_caption_scores[0].detach().cpu()
+            refined_alignment_scores[global_idx, 1] = refined_caption_scores[1].detach().cpu()
+            binding_consistency_scores[global_idx, 0] = binding_caption_scores[0].detach().cpu()
+            binding_consistency_scores[global_idx, 1] = binding_caption_scores[1].detach().cpu()
 
     # Global z-score on raw scores
-    score_matrix_mag_z = global_z(score_matrix_mag)
-    score_matrix_formula9_z = global_z(score_matrix_formula9)
+    normalized_alignment_scores = global_z_score(refined_alignment_scores)
+    normalized_binding_scores = global_z_score(binding_consistency_scores)
 
     # Local score after global z-score
-    score_matrix_local = score_matrix_mag_z + args.lambda_delta * score_matrix_formula9_z
+    local_scores = normalized_alignment_scores + args.lambda_delta * normalized_binding_scores
 
     # strict only
-    de = (score_matrix_eid[:, 0] - score_matrix_eid[:, 1]).detach().cpu()
-    dm = (score_matrix_mag[:, 0] - score_matrix_mag[:, 1]).detach().cpu()
-    df9 = (score_matrix_formula9[:, 0] - score_matrix_formula9[:, 1]).detach().cpu()
-    dl = (score_matrix_local[:, 0] - score_matrix_local[:, 1]).detach().cpu()
-    dg = (global_scores[:, 0] - global_scores[:, 1]).detach().cpu()
+    original_alignment_margin = (original_alignment_scores[:, 0] - original_alignment_scores[:, 1]).detach().cpu()
+    refined_alignment_margin = (refined_alignment_scores[:, 0] - refined_alignment_scores[:, 1]).detach().cpu()
+    binding_consistency_margin = (binding_consistency_scores[:, 0] - binding_consistency_scores[:, 1]).detach().cpu()
+    local_margin = (local_scores[:, 0] - local_scores[:, 1]).detach().cpu()
+    global_margin = (global_scores[:, 0] - global_scores[:, 1]).detach().cpu()
 
-    acc_eid_strict = (de > 0).float().mean().item()
-    acc_mag_strict = (dm > 0).float().mean().item()
-    acc_formula9_strict = (df9 > 0).float().mean().item()
-    acc_local_strict = (dl > 0).float().mean().item()
-    baseline_acc_strict = (dg > 0).float().mean().item()
+    original_alignment_accuracy = (original_alignment_margin > 0).float().mean().item()
+    refined_alignment_accuracy = (refined_alignment_margin > 0).float().mean().item()
+    binding_consistency_accuracy = (binding_consistency_margin > 0).float().mean().item()
+    local_accuracy = (local_margin > 0).float().mean().item()
+    global_accuracy = (global_margin > 0).float().mean().item()
 
-    print(f"strict Orig FGCLIP token↔patch true>false acc: {acc_eid_strict*100:.2f}%")
-    print(f"strict Magnet token↔patch true>false acc:      {acc_mag_strict*100:.2f}%")
-    print(f"strict Formula-9 weighted acc:                 {acc_formula9_strict*100:.2f}%")
-    print(f"strict Local score acc:                        {acc_local_strict*100:.2f}%")
-    print(f"strict Baseline global acc:                    {baseline_acc_strict*100:.2f}%\n")
+    print(f"Strict original token-patch accuracy: {original_alignment_accuracy*100:.2f}%")
+    print(f"Strict refined token-patch accuracy:  {refined_alignment_accuracy*100:.2f}%")
+    print(f"Strict binding consistency accuracy:  {binding_consistency_accuracy*100:.2f}%")
+    print(f"Strict combined local accuracy:       {local_accuracy*100:.2f}%")
+    print(f"Strict global baseline accuracy:      {global_accuracy*100:.2f}%\n")
 
-    # Formula (9) statistics
-    f9_true = score_matrix_formula9[:, 0].numpy()
-    f9_false = score_matrix_formula9[:, 1].numpy()
-    f9_margin = f9_true - f9_false
+    # Binding consistency statistics
+    binding_true_scores = binding_consistency_scores[:, 0].numpy()
+    binding_false_scores = binding_consistency_scores[:, 1].numpy()
+    binding_score_margin = binding_true_scores - binding_false_scores
 
-    print("===== Formula-9 weighted statistics =====")
-    print(f"[true captions ] mean={f9_true.mean():.6f}")
-    print(f"[false captions] mean={f9_false.mean():.6f}")
+    print("===== Binding consistency statistics =====")
+    print(f"[true captions ] mean={binding_true_scores.mean():.6f}")
+    print(f"[false captions] mean={binding_false_scores.mean():.6f}")
     print(
-        f"[compare       ] true>false: {(f9_margin > 0).sum()} "
-        f"({(f9_margin > 0).mean()*100:.2f}%) | "
-        f"true=false: {(f9_margin == 0).sum()} "
-        f"({(f9_margin == 0).mean()*100:.2f}%) | "
-        f"true<false: {(f9_margin < 0).sum()} "
-        f"({(f9_margin < 0).mean()*100:.2f}%)"
+        f"[compare       ] true>false: {(binding_score_margin > 0).sum()} "
+        f"({(binding_score_margin > 0).mean()*100:.2f}%) | "
+        f"true=false: {(binding_score_margin == 0).sum()} "
+        f"({(binding_score_margin == 0).mean()*100:.2f}%) | "
+        f"true<false: {(binding_score_margin < 0).sum()} "
+        f"({(binding_score_margin < 0).mean()*100:.2f}%)"
     )
-    print(f"[margin        ] mean(true-false)={f9_margin.mean():.6f}")
-    print(f"[margin abs    ] mean(|true-false|)={np.abs(f9_margin).mean():.6f}\n")
+    print(f"[margin        ] mean(true-false)={binding_score_margin.mean():.6f}")
+    print(f"[margin abs    ] mean(|true-false|)={np.abs(binding_score_margin).mean():.6f}\n")
 
     # Global z-score summary
     print("===== Global z-score summary =====")
-    print(f"[S_mag     ] mean={score_matrix_mag.mean().item():.6f}, std={score_matrix_mag.std().item():.6f}")
-    print(f"[Formula-9 ] mean={score_matrix_formula9.mean().item():.6f}, std={score_matrix_formula9.std().item():.6f}\n")
+    print(f"[Refined alignment] mean={refined_alignment_scores.mean().item():.6f}, std={refined_alignment_scores.std().item():.6f}")
+    print(f"[Binding consistency] mean={binding_consistency_scores.mean().item():.6f}, std={binding_consistency_scores.std().item():.6f}\n")
 
-    # lambda_delta sweep on z-scored local
-    print("=== Lambda-delta sweep after global z-score: S_local = z(S_mag) + lambda * z(Formula9) ===")
-    lambdas = torch.linspace(0, 2, 41)
-    best_lam = 0.0
-    best_acc = 0.0
+    # Binding consistency weight sweep
+    print("=== Binding weight sweep: local = normalized alignment + weight * normalized binding consistency ===")
+    binding_weights = torch.linspace(0, 2, 41)
+    best_binding_weight = 0.0
+    best_local_accuracy = 0.0
     line = []
-    for lam in lambdas:
-        score_mat = score_matrix_mag_z + lam * score_matrix_formula9_z
-        dlam = (score_mat[:, 0] - score_mat[:, 1]).detach().cpu()
-        acc = (dlam > 0).float().mean().item()
-        line.append(f"lambda={float(lam):.2f}  acc={acc*100:.2f}%")
-        if acc > best_acc:
-            best_acc = acc
-            best_lam = float(lam)
+    for binding_weight in binding_weights:
+        combined_local_scores = normalized_alignment_scores + binding_weight * normalized_binding_scores
+        combined_local_margin = (combined_local_scores[:, 0] - combined_local_scores[:, 1]).detach().cpu()
+        acc = (combined_local_margin > 0).float().mean().item()
+        line.append(f"binding_weight={float(binding_weight):.2f}  acc={acc*100:.2f}%")
+        if acc > best_local_accuracy:
+            best_local_accuracy = acc
+            best_binding_weight = float(binding_weight)
     print(" ".join(line))
-    print(f"[Lambda-delta] best lambda≈{best_lam:.2f}, acc≈{best_acc*100:.2f}%\n")
+    print(f"[Binding weight] best weight={best_binding_weight:.2f}, acc≈{best_local_accuracy*100:.2f}%\n")
 
-    # Fusion-1 only
+    # Global-local margin fusion
     eps = 1e-6
-    alphas = torch.linspace(0, 1, 101)
+    fusion_weights = torch.linspace(0, 1, 101)
 
-    print("=== [Fusion-1] scale-only margins: fused = a*dg/std_g + (1-a)*dl/std_l; threshold 0 ===")
-    sd_g = dg.std() + eps
-    sd_l = dl.std() + eps
-    best_a1, best_acc1 = 0.0, 0.0
+    print("=== Global-local fusion: weighted sum of scaled margins; threshold 0 ===")
+    global_margin_std = global_margin.std() + eps
+    local_margin_std = local_margin.std() + eps
+    best_fusion_weight, best_fusion_accuracy = 0.0, 0.0
     line = []
-    for a in alphas:
-        fused = a * (dg / sd_g) + (1 - a) * (dl / sd_l)
-        acc = (fused > 0).float().mean().item()
-        line.append(f"alpha={float(a):.2f}  acc={acc*100:.2f}%")
-        if acc > best_acc1:
-            best_a1, best_acc1 = float(a), acc
+    for fusion_weight in fusion_weights:
+        fused_margin = fusion_weight * (global_margin / global_margin_std) + (1 - fusion_weight) * (local_margin / local_margin_std)
+        acc = (fused_margin > 0).float().mean().item()
+        line.append(f"fusion_weight={float(fusion_weight):.2f}  acc={acc*100:.2f}%")
+        if acc > best_fusion_accuracy:
+            best_fusion_weight, best_fusion_accuracy = float(fusion_weight), acc
     print(" ".join(line))
-    print(f"[Fusion-1] best alpha≈{best_a1:.2f}, acc≈{best_acc1*100:.2f}%\n")
+    print(f"[Global-local fusion] best weight={best_fusion_weight:.2f}, acc≈{best_fusion_accuracy*100:.2f}%\n")
 
 
 if __name__ == "__main__":
